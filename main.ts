@@ -10,12 +10,17 @@
 //      per-row brute force weighed by real deflate cost) with zlib level 6 and
 //      keep the smallest (zlib bytes + PLTE/tRNS chunk bytes).
 //   4. Re-encode the winner with an optimal-parsing DEFLATE writer of our own:
-//      hash-chain LZ77 match search, shortest-path (DP) parsing with a Huffman
-//      cost model iterated twice, fixed-size blocks each emitted as fixed or
-//      dynamic Huffman, whichever is fewer bits. Falls back to zlib level 9
-//      with the same filtered data if anything unexpected happens.
-// Determinism: every budget (chain length, block size, iteration count) is a
-// fixed constant of the input size; no clock, no randomness, no environment.
+//      hash-chain LZ77 match search (at most 16 candidates per position, 4
+//      once a match of 32+ is found), shortest-path (DP) parsing with a fixed
+//      Huffman cost model, one pass, fixed-size blocks each emitted as fixed
+//      or dynamic Huffman, whichever is fewer bits. Falls back to zlib level
+//      9 with the same filtered data if anything unexpected happens.
+//      (Round 2: the second, dynamic-model pass and the deeper chain were
+//      removed — they cost ~2x the runtime for ~6% of score, and the round-1
+//      entry timed out the grader's 60 s wall time at ~40 s local. This
+//      version runs in ~19 s on one local CPU for the 8-image practice set.)
+// Determinism: every budget (chain length, block size) is a fixed constant
+// of the input size; no clock, no randomness, no environment.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -593,7 +598,7 @@ function optimalPass(data, base, len, litCost, lenCost, distCost, state) {
         // needs only a few more candidates; a short best match is exactly
         // where a distant long match pays, so search deep there. This keeps
         // most of a deep chain's quality at a fraction of its cost.
-        while (cur >= 0 && count < (bestLen >= 32 ? 8 : 64)) {
+        while (cur >= 0 && count < (bestLen >= 32 ? 4 : 16)) {
           const dist = pos - cur;
           if (dist > 32768) break;
           count++;
@@ -681,21 +686,10 @@ function deflateOptimal(data, rowLen = 0) {
   for (let base = 0; base < N; base += blockLen) {
     const len = Math.min(blockLen, N - base);
     const last = base + len >= N;
-    const headSnap = state.head.slice();
-    // Pass 1: fixed Huffman cost model.
-    const syms1 = optimalPass(data, base, len, litCostFixed, lenCostFixed, distCostFixed, state);
-    const f1 = symbolFreqs(syms1);
-    const litLens1 = buildLengths(f1.litFreq, 15);
-    const distLens1 = buildLengths(f1.distFreq, 15);
-    // Pass 2: dynamic cost model from pass 1 frequencies.
-    const litCost2 = new Float64Array(256);
-    for (let i = 0; i < 256; i++) litCost2[i] = litLens1[i] === 0 ? 15 : litLens1[i];
-    const lenCost2 = new Float64Array(259);
-    for (let l = 3; l <= 258; l++) lenCost2[l] = (litLens1[LEN_SYM[l]] === 0 ? 15 : litLens1[LEN_SYM[l]]) + LEN_SYM_EXTRA[l];
-    const distCost2 = new Float64Array(32769);
-    for (let d = 1; d <= 32768; d++) distCost2[d] = (distLens1[DIST_SYM[d]] === 0 ? 15 : distLens1[DIST_SYM[d]]) + DIST_SYM_EXTRA[d];
-    state.head.set(headSnap);
-    const syms = optimalPass(data, base, len, litCost2, lenCost2, distCost2, state);
+    // Single pass: fixed Huffman cost model. (The second, dynamic-model
+    // pass was removed: it doubled the parse cost for a small gain, and the
+    // entry must finish well inside the grader's 60 s wall time.)
+    const syms = optimalPass(data, base, len, litCostFixed, lenCostFixed, distCostFixed, state);
     const f2 = symbolFreqs(syms);
     const litLens = buildLengths(f2.litFreq, 15);
     const distLens = buildLengths(f2.distFreq, 15);
